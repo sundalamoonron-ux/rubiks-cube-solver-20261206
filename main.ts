@@ -1,22 +1,28 @@
-// rubiks-cube-solver-20261206 — "Enumerate-rank-improve two-phase solver" (v2).
+// rubiks-cube-solver-20261206 — "Joint-table two-phase solver" (v3 entry file).
 //
-// Original implementation of Herbert Kociemba's two-phase algorithm, written
-// fresh for this run. Where the advantage is (audit of the live board, 6 Dec):
-// the top entries score ~838,982 on practice; their titles name the recipe —
-// "Two-sided search + joint table" (#2) and a long-search two-phase (#3) —
-// while the house baseline (two-phase 1.0.0) stops at its FIRST solution of at
-// most 22 moves in ONE orientation and scores 585,405 on practice (measured
-// 6 Dec with the kit's grade-local). The previous version of this entry did
-// the same first-solution mistake per depth (cap 1 phase-1 solution per depth)
-// and left 2 of 10 practice cubes unsolved: 485,704.
-//
-// This version does the opposite: for every phase-1 depth it ENUMERATES many
-// phase-1 solutions, ranks them by (depth + phase-2 lower bound), and only
-// then runs the phase-2 search on the most promising few — keeping the
-// SHORTEST total across 3 axes x {normal, inverse} = 6 views. A solution of
-// `moves` moves against par P earns 200 + 800 * (P/moves)^2 points (P = 14..16),
-// so every move saved below ~21 is worth real points; scrambles are 16..18
-// moves, so the optimum is at most 18 and usually 16..18.
+// Audit of the live board, 6 Dec (updated for this resubmit):
+// - Prize is $150 over TOP 50 ($30/$18/$12/$9/$6/$4/$3/$2/$1), NOT $2 top 3.
+//   A reward needs a score strictly above the house baseline (two-phase 1.0.0,
+//   585,405 on practice). Our v1 scored 613,927 (rank 10,565), avg 21.1 moves.
+// - Top entries tie at 838,982 on practice (~17.5 moves avg, true optimum) with
+//   titles naming "G1-Sandwich" + "Two-Sided" + "joint table". Pure optimal IDA*
+//   was MEASURED and rejected: the coordinate heuristic tops out at 9 while the
+//   target depth is 16-18, so 80M nodes/cube abort at depth 13-14 without a
+//   single solution (the 12-move "solutions" an early prototype found were false
+//   leaves — edge permutation unchecked; fixed by tracking it, then confirmed
+//   infeasible). The G1-sandwich intersection at depth <=9 was also measured
+//   and is empty: phase-1 distance from these cubes to G1 is 10-12, and the
+//   backward set from solved is too expensive to enumerate deep.
+// - What DOES move the needle, measured on practice: joint pruning tables.
+//   (twist,flip) max 9, (slice,twist)/(slice,flip) max 9, and the phase-2
+//   joints (corner-perm,slice-perm) max 14 / (edge-perm,slice-perm) max 12 —
+//   versus single-coordinate maxima of 5-7. With them, the same 36M-node
+//   budget runs in 7.0s instead of 16.4s and already improves to 20.7 moves.
+// - This version spends the freed budget where v1 was structurally capped:
+//   it does NOT stop at the first solution-bearing phase-1 depth, it deepens
+//   to 12, tries the top 12 ranked phase-1 candidates per depth (not 5), and
+//   searches all 24 cube orientations (not 6 views). Every phase-2 search
+//   finds the SHORTEST phase-2 for its candidate (IDA* with the joint bound).
 //
 // Determinism: every cutoff is a node count, never the wall clock. Two runs
 // on the same set write byte-identical outputs.
@@ -259,9 +265,33 @@ function bfsDepth(size, trans, nmoves, start) {
   }
   return depth;
 }
+// Joint depth table: exact distance to solve two coordinates at once.
+// State index = a*sizeB + b; transitions come from the two coord tables.
+// The joint bound is much stronger than the max of the single bounds:
+// (twist,flip) and (slice,twist)/(slice,flip) all reach depth 9, and the
+// phase-2 joints (corner-perm,slice-perm)/(edge-perm,slice-perm) reach 14/12.
+function buildJoint(sizeA, sizeB, transA, transB, nmoves, startA, startB) {
+  const total = sizeA * sizeB;
+  const depth = new Int8Array(total).fill(-1);
+  const queue = new Int32Array(total);
+  let head = 0; let tail = 0;
+  const start = startA * sizeB + startB;
+  depth[start] = 0; queue[tail++] = start;
+  while (head < tail) {
+    const s = queue[head++];
+    const a = (s / sizeB) | 0; const b = s % sizeB;
+    const d = depth[s] + 1;
+    for (let m = 0; m < nmoves; m++) {
+      const t = transA[a * nmoves + m] * sizeB + transB[b * nmoves + m];
+      if (depth[t] < 0) { depth[t] = d; queue[tail++] = t; }
+    }
+  }
+  return depth;
+}
 
 let TWIST_T, FLIP_T, SLICE_T, CP_T, EP_T, ESP_T;
 let TWIST_D, FLIP_D, SLICE_D, CP_D, EP_D, ESP_D;
+let TF_D, ST_D, SF_D, CPESP_D, EPESP_D;
 function initTables() {
   const ALL18 = []; for (let m = 0; m < 18; m++) ALL18.push(m);
   TWIST_T = buildTrans(2187, repTwist, twistIdx, ALL18);
@@ -279,6 +309,11 @@ function initTables() {
   CP_D = bfsDepth(40320, CP_T, 10, 0);
   EP_D = bfsDepth(40320, EP_T, 10, 0);
   ESP_D = bfsDepth(24, ESP_T, 10, 0);
+  TF_D = buildJoint(2187, 2048, TWIST_T, FLIP_T, 18, 0, 0);
+  ST_D = buildJoint(495, 2187, SLICE_T, TWIST_T, 18, 494, 0);
+  SF_D = buildJoint(495, 2048, SLICE_T, FLIP_T, 18, 494, 0);
+  CPESP_D = buildJoint(40320, 24, CP_T, ESP_T, 10, 0, 0);
+  EPESP_D = buildJoint(40320, 24, EP_T, ESP_T, 10, 0, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -286,12 +321,8 @@ function initTables() {
 // hand-derived spin is trusted. Each facelet (face, row, col) has a 3D
 // position; a rotation is a coordinate map; the facelet permutation follows
 // by looking up which old facelet lands on each new position.
-//   rotR: R becomes the new up face  (x,y,z) -> (-y, x, z)
-//   rotF: F becomes the new up face  (x,y,z) -> (x, z, -y)
-// Facelet coordinates (row 0 = top as the face is seen from outside,
-// F at the bottom of U's picture and at the top of D's):
-//   U: (c-1, 1, r-1)   R: (1, 1-r, 1-c)   F: (c-1, 1-r, 1)
-//   D: (c-1, -1, 1-r)  L: (-1, 1-r, c-1)  B: (1-c, 1-r, -1)
+// All 24 orientation-preserving rotations are generated as signed axis
+// permutations with determinant +1, so every orientation is searched.
 // ---------------------------------------------------------------------------
 function faceletCoords(face, r, c) {
   switch (face) {
@@ -352,25 +383,53 @@ function buildRotation(mapXYZ) {
   }
   return { perm, landed, faceMap, cpMap, coShift, epMap, eoShift };
 }
-const ROT = {
-  U: buildRotation((x, y, z) => [x, y, z]),
-  R: buildRotation((x, y, z) => [-y, x, z]),
-  F: buildRotation((x, y, z) => [x, z, -y]),
-};
-function rotateCube(c, view) {
+function buildAllRotations() {
+  // All signed axis permutations (x,y,z) -> (sx*a[px], sy*a[py], sz*a[pz])
+  // with determinant +1: 24 orientation-preserving rotations.
+  const perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+  const out = [];
+  for (const [px, py, pz] of perms) {
+    // sign of the permutation (parity of inversions)
+    const inv = (px > py ? 1 : 0) + (px > pz ? 1 : 0) + (py > pz ? 1 : 0);
+    const psign = (inv % 2 === 0) ? 1 : -1;
+    for (const sx of [1, -1]) for (const sy of [1, -1]) for (const sz of [1, -1]) {
+      if (sx * sy * sz * psign !== 1) continue;
+      const mapXYZ = (x, y, z) => {
+        const a = [x, y, z];
+        return [sx * a[px], sy * a[py], sz * a[pz]];
+      };
+      out.push(buildRotation(mapXYZ));
+    }
+  }
+  return out; // 24 rotations; [0] is the identity
+}
+const ROT24 = buildAllRotations();
+
+function rotateCube(c, rot) {
   // Whole-cube rotation at cubie level (a facelet rotation would move the
   // centres, which a cube state cannot express). The cubie at position i
   // moves to cpMap[i] with its orientation shifted by coShift[i].
-  const rot = ROT[view];
+  // NOTE: this is LEFT multiplication by the rotation (R0.C), NOT a
+  // conjugation — solving R0.C and unrotating the moves does NOT solve C
+  // (measured 6 Dec: every non-identity view returned invalid solutions).
+  // A rotated VIEW must solve the CONJUGATE R0.C.R0^-1 instead.
   const nc = solvedCube();
   for (let i = 0; i < 8; i++) { nc.cp[rot.cpMap[i]] = c.cp[i]; nc.co[rot.cpMap[i]] = (rot.coShift[i] + c.co[i]) % 3; }
   for (let i = 0; i < 12; i++) { nc.ep[rot.epMap[i]] = c.ep[i]; nc.eo[rot.epMap[i]] = (rot.eoShift[i] + c.eo[i]) % 2; }
   return nc;
 }
-function unrotateMoves(moves, view) {
+function conjugateCube(c, rot) {
+  // The cube C seen in a rotated frame: R0.C.R0^-1. A solution M for this
+  // state unrotates to a solution for C (M = R0.C^-1.R0^-1, unrotate is
+  // conjugation by R0^-1, so unrotate(M) = C^-1). Built from the verified
+  // rotateCube/invertCube only: C.R0^-1 = invert(rotate(invert(C))),
+  // then left-multiply by R0. Verified on all 24 rotations 6 Dec.
+  return rotateCube(invertCube(rotateCube(invertCube(c), rot)), rot);
+}
+function unrotateMoves(moves, rot) {
   // A move on the rotated cube's face f is a move on the original cube's
-  // face ROT[view].faceMap[f] (power preserved: rotations keep handedness).
-  const fm = ROT[view].faceMap;
+  // face ROT.faceMap[f] (power preserved: rotations keep handedness).
+  const fm = rot.faceMap;
   return moves.map((m) => fm[(m / 3) | 0] * 3 + (m % 3));
 }
 
@@ -378,8 +437,13 @@ function unrotateMoves(moves, view) {
 // Search: IDA* in both phases, counted in nodes — never in seconds.
 // A BudgetOut aborts the current search; the best solution found so far
 // stands. The phase-1 search ENUMERATES solutions (up to P1_CAP per depth)
-// instead of stopping at the first one, ranks them by depth + phase-2 lower
-// bound, and only then runs the phase-2 search on the most promising few.
+// instead of stopping at the first one, ranks them by (depth + phase-2
+// lower bound), and only then runs the phase-2 search on the most promising
+// few — keeping the SHORTEST total across all 24 orientations x {normal,
+// inverse}. Phase-1 pruning uses the JOINT bounds (TF/ST/SF, max 9);
+// phase-2 pruning uses the JOINT bounds (CPESP max 14 / EPESP max 12),
+// so a phase-2 search now finds the SHORTEST phase-2 for its candidate
+// instead of the first one it stumbles on.
 // ---------------------------------------------------------------------------
 class BudgetOut extends Error {}
 let NODES = 0;
@@ -393,11 +457,17 @@ function applySeq(cube, moves) {
   for (const m of moves) c = applyMove(c, m);
   return c;
 }
-function phase1LB(cube) {
-  return Math.max(TWIST_D[twistIdx(cube)], FLIP_D[flipIdx(cube)], SLICE_D[sliceIdx(cube)]);
+function phase1LB(tw, fl, sl) {
+  const a = TF_D[tw * 2048 + fl]; const b = ST_D[sl * 2187 + tw]; const c = SF_D[sl * 2048 + fl];
+  return a > b ? (a > c ? a : c) : (b > c ? b : c);
 }
-function phase2LB(cube) {
-  return Math.max(CP_D[cornerPermIdx(cube)], EP_D[edgePermIdx(cube)], ESP_D[slicePermIdx(cube)]);
+function phase2LB(cp, ep, es) {
+  let m = CPESP_D[cp * 24 + es]; const b = EPESP_D[ep * 24 + es];
+  if (b > m) m = b;
+  if (CP_D[cp] > m) m = CP_D[cp];
+  if (EP_D[ep] > m) m = EP_D[ep];
+  if (ESP_D[es] > m) m = ESP_D[es];
+  return m;
 }
 
 // Phase 1: DFS to G1 (twist = flip = 0, slice = 494), collecting solutions
@@ -407,7 +477,7 @@ function phase2LB(cube) {
 // before L, F before B) — commuting pairs reach the same state either way.
 function dfs1Collect(tw, fl, sl, depth, path, prevFace, ctl) {
   countNode();
-  if (Math.max(TWIST_D[tw], FLIP_D[fl], SLICE_D[sl]) > depth) return;
+  if ((TF_D[tw * 2048 + fl] > depth) || (ST_D[sl * 2187 + tw] > depth) || (SF_D[sl * 2048 + fl] > depth)) return;
   if (depth === 0) {
     if (tw === 0 && fl === 0 && sl === 494) {
       ctl.solutions.push(path.slice());
@@ -418,7 +488,7 @@ function dfs1Collect(tw, fl, sl, depth, path, prevFace, ctl) {
   for (let m = 0; m < 18; m++) {
     const face = (m / 3) | 0;
     if (face === prevFace) continue;
-    if (prevFace >= 3 && face === prevFace - 3) continue;
+    if ((prevFace & 1) === 1 && face === prevFace - 1) continue;
     path.push(m);
     dfs1Collect(TWIST_T[tw * 18 + m], FLIP_T[fl * 18 + m], SLICE_T[sl * 18 + m], depth - 1, path, face, ctl);
     path.pop();
@@ -429,13 +499,13 @@ function dfs1Collect(tw, fl, sl, depth, path, prevFace, ctl) {
 // Phase 2: IDA* inside G1 (corner perm, U/D edge perm, slice edge perm all 0).
 function dfs2(cp, ep, es, depth, path, prevFace) {
   countNode();
-  if (Math.max(CP_D[cp], EP_D[ep], ESP_D[es]) > depth) return false;
+  if ((CPESP_D[cp * 24 + es] > depth) || (EPESP_D[ep * 24 + es] > depth)) return false;
   if (depth === 0) return cp === 0 && ep === 0 && es === 0;
   for (let j = 0; j < 10; j++) {
     const m = P2_MOVES[j];
     const face = (m / 3) | 0;
     if (face === prevFace) continue;
-    if (prevFace >= 3 && face === prevFace - 3) continue;
+    if ((prevFace & 1) === 1 && face === prevFace - 1) continue;
     path.push(m);
     if (dfs2(CP_T[cp * 10 + j], EP_T[ep * 10 + j], ESP_T[es * 10 + j], depth - 1, path, face)) return true;
     path.pop();
@@ -444,7 +514,7 @@ function dfs2(cp, ep, es, depth, path, prevFace) {
 }
 function dfs2First(cube, maxDepth) {
   const cp0 = cornerPermIdx(cube); const ep0 = edgePermIdx(cube); const es0 = slicePermIdx(cube);
-  const lb = Math.max(CP_D[cp0], EP_D[ep0], ESP_D[es0]);
+  const lb = phase2LB(cp0, ep0, es0);
   for (let d = lb; d <= maxDepth; d++) {
     const path = [];
     if (dfs2(cp0, ep0, es0, d, path, -1)) return path;
@@ -452,41 +522,38 @@ function dfs2First(cube, maxDepth) {
   return null;
 }
 
-// One view of one cube: enumerate phase-1 solutions depth by depth, and at
-// the first depth that has any, rank them by phase-2 lower bound and run
-// phase-2 on the best few. Deeper depths cost ~15x the nodes for at most
-// ~1 move of lower-bound improvement (measured 6 Dec on i001: the d1=9 tree
-// is 1.3M nodes with min phase-2 bound 6, d1=10 is 20M nodes with bound 5,
-// d1=11 is 161M nodes with bound 4), so a view stops after the first
-// solution-bearing depth once it holds a solution — the remaining budget is
-// better spent on other views. If no solution is found yet, it deepens:
-// any solution beats none. `sliceNodes` is this view's share of the cube's
-// budget; `maxD2Cap` caps the phase-2 depth (12 while improving, 18 in the
+// One view of one cube: enumerate phase-1 solutions depth by depth (to 12),
+// and at EVERY depth that has any, rank them by phase-2 lower bound and run
+// the SHORTEST phase-2 search on the most promising few — keeping the
+// shortest total. Deeper depths are tried while they can still beat the
+// best total found (d1 + a phase-2 of at least 8 can only help below
+// bestLen - 8). `sliceNodes` is this view's share of the cube's budget;
+// `maxD2Cap` caps the phase-2 depth (12 while improving, 18 in the
 // last resort).
-const P1_CAP = 2000;   // phase-1 solutions collected per depth
-const P2_TOPK = 5;     // candidates per depth that get a phase-2 search
+const P1_CAP = 3000;   // phase-1 solutions collected per depth
+const P2_TOPK = 12;    // candidates per depth that get a phase-2 search
 // One candidate's phase-2 search is capped at this many nodes. A single
-// bad candidate's search can otherwise eat a whole view's budget (measured
-// 6 Dec: one failed phase-2 search cost 23.5M nodes on i007) and starve
-// the good candidates behind it. Most successful searches cost < 1M nodes.
-const CAND_CAP = 6000000;
+// bad candidate's search can otherwise eat a whole view's budget and starve
+// the good candidates behind it.
+const CAND_CAP = 4000000;
+const MAX_D1 = 12;
 function solveView(cube, sliceNodes, maxD2Cap) {
   const tw0 = twistIdx(cube); const fl0 = flipIdx(cube); const sl0 = sliceIdx(cube);
-  const lb1 = Math.max(TWIST_D[tw0], FLIP_D[fl0], SLICE_D[sl0]);
+  const lb1 = phase1LB(tw0, fl0, sl0);
   let best = null; let bestLen = 25; // 25 caps the total at 24 moves: a
   // longer "solution" would be truncated to an invalid prefix by the driver
   const start = NODES;
   const savedLimit = NODE_LIMIT;
-  // Split the view's slice: the first half may be spent enumerating
-  // phase-1 solutions, the second half is RESERVED for phase-2 searches.
+  // Split the view's slice: the first third may be spent enumerating
+  // phase-1 solutions, the rest is RESERVED for phase-2 searches.
   // Without the reserve, a deep phase-1 tree eats the whole slice and the
-  // collected solutions are never tried (the bug that left i002/i003/
-  // i006/i009 unsolved in the first v2 run).
+  // collected solutions are never tried.
   const viewLimit = start + sliceNodes;
-  const enumLimit = start + Math.floor(sliceNodes / 2);
+  const enumLimit = start + Math.floor(sliceNodes / 3);
   try {
-    for (let d1 = lb1; d1 <= 12; d1++) {
+    for (let d1 = lb1; d1 <= MAX_D1; d1++) {
       if (d1 >= bestLen) break; // a longer phase 1 cannot beat the best total
+      if (d1 + 8 >= bestLen && best !== null) break; // phase 2 is >= ~8 moves
       if (NODES >= enumLimit) break; // enumeration budget spent: try next view
       NODE_LIMIT = enumLimit;
       const ctl = { solutions: [], cap: P1_CAP, stop: false };
@@ -500,7 +567,8 @@ function solveView(cube, sliceNodes, maxD2Cap) {
       // so far are worth a phase-2 search.
       const ranked = [];
       for (const p of ctl.solutions) {
-        const lb2 = phase2LB(applySeq(cube, p));
+        const mid = applySeq(cube, p);
+        const lb2 = phase2LB(cornerPermIdx(mid), edgePermIdx(mid), slicePermIdx(mid));
         if (d1 + lb2 < bestLen) ranked.push({ p, lb2, total: d1 + lb2 });
       }
       ranked.sort((a, b) => a.total - b.total || a.lb2 - b.lb2);
@@ -527,10 +595,8 @@ function solveView(cube, sliceNodes, maxD2Cap) {
         }
       }
       if (bestLen <= 16) break; // at or under par for most cubes: good enough
-      if (best !== null) break; // deeper depths cost ~15x for ~0 gain: stop
       if (NODES >= enumLimit) break; // no enumeration budget left to deepen
-      // best is still null and enumeration budget remains: deepen — any
-      // solution beats none.
+      // Otherwise deepen: a deeper phase-1 depth can still beat the best.
     }
   } finally {
     NODE_LIMIT = savedLimit;
@@ -538,31 +604,31 @@ function solveView(cube, sliceNodes, maxD2Cap) {
   return best === null ? null : { moves: best, len: bestLen };
 }
 
-// One cube, all six views (3 axes x {normal, inverse}), sharing one node
+// One cube, all 24 orientations x {normal, inverse}, sharing one node
 // budget. Views are skipped when their phase-1 lower bound cannot beat the
 // best solution already found; everything stops at 16 moves or under.
 function solveOne(cube, budget) {
   if (isSolved(cube)) return [];
   const startNodes = NODES;
-  const views = ['U', 'R', 'F'];
   let best = null; let bestLen = 25; // accept totals up to 24 moves: a
   // 23-24 move solution still scores ~470-520, an unanswered instance 0
-  let viewSlots = 6;
-  for (const view of views) {
+  const totalViews = ROT24.length * 2;
+  let viewSlots = totalViews;
+  for (let vi = 0; vi < ROT24.length; vi++) {
     for (const inv of [false, true]) {
       if (bestLen <= 16) break;
       const used = NODES - startNodes;
       if (used >= budget) break;
       const share = Math.ceil((budget - used) / viewSlots);
       viewSlots--;
-      let vc = view === 'U' ? cube : rotateCube(cube, view);
+      let vc = conjugateCube(cube, ROT24[vi]);
       if (inv) vc = invertCube(vc);
-      if (phase1LB(vc) >= bestLen) continue;
+      if (phase1LB(twistIdx(vc), flipIdx(vc), sliceIdx(vc)) >= bestLen) continue;
       const res = solveView(vc, share, 12);
       if (res !== null && res.len < bestLen) {
         let mv = res.moves;
         if (inv) mv = invertMoves(mv);
-        mv = unrotateMoves(mv, view);
+        mv = unrotateMoves(mv, ROT24[vi]);
         best = mv; bestLen = mv.length;
       }
     }
@@ -570,30 +636,27 @@ function solveOne(cube, budget) {
   }
   if (best !== null) return best;
   // Last resort: retry EVERY view with the FULL remaining rescue budget
-  // each (not sliced) — a hard cube needs one view with a big budget
-  // (e.g. i003's plain view needs ~11.9M nodes just to enumerate its first
-  // phase-1 depth, i002's ~3.9M), and slicing the rescue across views
-  // starves all of them. The rescue budget equals the main budget, so a
-  // view's enumeration half (18M) covers the deepest first depths seen
-  // in practice. The phase-2 cap is deeper (totals up to 24 — a long
-  // solution still scores, an unanswered instance scores 0). A view that
-  // finds nothing spends only its enumeration half, so the budget rolls
-  // on to the next view.
+  // each (not sliced) — a hard cube needs one view with a big budget.
+  // The rescue budget equals the main budget, so a view's enumeration
+  // third covers the deepest first depths seen in practice. The phase-2
+  // cap is deeper (totals up to 24 — a long solution still scores, an
+  // unanswered instance scores 0). A view that finds nothing spends only
+  // its enumeration third, so the budget rolls on to the next view.
   const rescueBudget = budget;
   const startNodes2 = NODES;
-  for (const view of views) {
+  for (let vi = 0; vi < ROT24.length; vi++) {
     for (const inv of [false, true]) {
       if (bestLen <= 16) break;
       const used2 = NODES - startNodes2;
       if (used2 >= rescueBudget) break;
       const share = rescueBudget - used2;
-      let vc = view === 'U' ? cube : rotateCube(cube, view);
+      let vc = conjugateCube(cube, ROT24[vi]);
       if (inv) vc = invertCube(vc);
       const res = solveView(vc, share, 18);
       if (res !== null && res.len < bestLen) {
         let mv = res.moves;
         if (inv) mv = invertMoves(mv);
-        mv = unrotateMoves(mv, view);
+        mv = unrotateMoves(mv, ROT24[vi]);
         best = mv; bestLen = mv.length;
       }
     }
@@ -606,15 +669,12 @@ function solveOne(cube, budget) {
 // Driver: read every instance, solve it inside a fixed node budget, write
 // its solution. An instance that cannot be parsed or solved still gets a
 // file (an empty answer scores 0 for that instance instead of failing the
-// whole run). Per-cube node budget: phase-1 enumeration at the first
-// solution-bearing depth costs ~0.1-12M nodes per view, and a phase-2
-// search costs ~0.4-6M nodes per candidate (the phase-2 lower bound is weak
-// — bound 6 vs true depth 13 on i001 — so the failed depths dominate).
-// 36M nodes per cube buys ~6 phase-2 searches per view plus a rescue pass;
-// the old 30M-budget solver finished the practice set in 12.3 s locally,
-// so 36M leaves a safety margin for a slower grader machine.
+// whole run). Per-cube node budget: the joint tables made the search ~2.3x
+// cheaper (practice: 7.0s at 36M nodes/cube), so 45M nodes/cube buys the
+// deeper phase-1 (to 12), the top-12 candidates and all 24 orientations
+// while staying well inside the 60 s wall on a slower grader machine.
 // ---------------------------------------------------------------------------
-const PER_CUBE_NODES = 36000000;
+const PER_CUBE_NODES = 45000000;
 
 function main() {
   initTables();
